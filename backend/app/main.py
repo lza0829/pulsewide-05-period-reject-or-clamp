@@ -30,6 +30,21 @@ def ui_only(payload: dict) -> dict:
         out["report"] = payload["report"]
     if "ok" in payload:
         out["ok"] = bool(payload["ok"])
+    # 判定用的标量字段原样透传，页面不出现原始结构包即可。
+    for key in (
+        "verdict",
+        "label",
+        "deliver",
+        "policy",
+        "sample",
+        "in_window",
+        "clamp",
+        "measured",
+        "measured_high",
+        "measured_final_high",
+    ):
+        if key in payload:
+            out[key] = payload[key]
     return out
 
 
@@ -53,6 +68,41 @@ def api_catalog():
 @app.get("/api/period")
 def api_period():
     return ui_only(suite.period_view())
+
+
+@app.get("/api/policy")
+def api_policy():
+    return ui_only(suite.policy_view())
+
+
+@app.post("/api/policy")
+def api_policy_set(body: dict | None = None):
+    body = body or {}
+    return ui_only(
+        suite.set_policy(
+            clamp=body.get("clamp"),
+            sample=body.get("sample"),
+            case=body.get("case"),
+        )
+    )
+
+
+@app.post("/api/period")
+def api_period_write(body: dict | None = None):
+    """写入一份周期样本；随后周期刻度/占空对照/终局并读按同一口径判定。"""
+    body = body or {}
+    return ui_only(
+        suite.set_policy(
+            clamp=body.get("clamp"),
+            case={
+                "period": body.get("period", 16),
+                "duty": body.get("duty", 6),
+                "restore_period": body.get("restore_period", 0),
+                "restore_duty": body.get("restore_duty", 0),
+                "name": body.get("name") or "写入样本",
+            },
+        )
+    )
 
 
 @app.post("/api/duty")

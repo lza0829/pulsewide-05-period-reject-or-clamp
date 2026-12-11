@@ -15,6 +15,7 @@ async function api(path, opts) {
 const NAV = [
   ["/", "脉册开场"],
   ["/period", "周期刻度"],
+  ["/policy", "处置口径"],
   ["/duty", "占空对照"],
   ["/edges", "高低边沿"],
   ["/dead", "死区空隙"],
@@ -105,6 +106,58 @@ function useUi(path, method = "GET") {
   return { data, err, busy, load };
 }
 
+function PolicyPage() {
+  const { data, err, busy, load } = useUi("/api/policy", "GET");
+  const [sample, setSample] = useState("");
+  const choose = useCallback(
+    async (payload) => {
+      try {
+        await api("/api/policy", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        if (payload.sample) setSample(payload.sample);
+        // 切换后重读口径页，三处判定同刻换面
+        await load();
+      } catch (e) {
+        // 口径切换失败就保留旧页，不伪装成功
+        console.error(e);
+      }
+    },
+    [load]
+  );
+  return (
+    <Panel
+      title="处置口径"
+      data={data}
+      err={err}
+      busy={busy}
+      onRefresh={load}
+      extra={
+        <>
+          <button type="button" disabled={busy} onClick={() => choose({ clamp: false })}>
+            禁出成品
+          </button>
+          <button type="button" disabled={busy} onClick={() => choose({ clamp: true })}>
+            夹住仍交圈
+          </button>
+          {["合法对照", "轻微越窗", "严重越窗", "改回合法"].map((n) => (
+            <button
+              type="button"
+              key={n}
+              disabled={busy}
+              onClick={() => choose({ sample: n })}
+            >
+              {n}
+            </button>
+          ))}
+          {sample && <span className="chip">{sample}</span>}
+        </>
+      }
+    />
+  );
+}
+
 function Page({ title, path, method = "GET", runLabel }) {
   const { data, err, busy, load } = useUi(path, method);
   return (
@@ -141,6 +194,7 @@ export default function App() {
           <Routes>
             <Route path="/" element={<Page title="脉册开场" path="/api/catalog" />} />
             <Route path="/period" element={<Page title="周期刻度" path="/api/period" />} />
+            <Route path="/policy" element={<PolicyPage />} />
             <Route path="/duty" element={<Page title="占空对照" path="/api/duty" method="POST" runLabel="跑占空" />} />
             <Route path="/edges" element={<Page title="高低边沿" path="/api/edges" />} />
             <Route path="/dead" element={<Page title="死区空隙" path="/api/dead" method="POST" runLabel="跑死区" />} />

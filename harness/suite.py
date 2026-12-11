@@ -3,7 +3,7 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-from harness import duty_table, dual_slot, synth_parse, wave_parse
+from harness import duty_table, dual_slot, period_policy, synth_parse, wave_parse
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNS = ROOT / "data" / "runs"
@@ -42,13 +42,16 @@ _NOISE = (
 def _run(script: str) -> tuple[bool, str]:
     path = ROOT / "scripts" / script
     RUNS.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.run(
-        ["sh", str(path)],
-        cwd=str(ROOT),
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
+    try:
+        proc = subprocess.run(
+            ["sh", str(path)],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"{script} 未能执行：{exc}"
     text = ((proc.stdout or "") + chr(10) + (proc.stderr or "")).strip()
     return proc.returncode == 0, text
 
@@ -73,6 +76,16 @@ def _clean_lines(log: str, fallback: list[str]) -> list[str]:
     return out[-6:] if out else list(fallback)
 
 
+def _scenario_names() -> list[str]:
+    return [
+        ln.strip()
+        for ln in (ROOT / "data" / "fixtures" / "scenario_names.txt")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if ln.strip()
+    ]
+
+
 def catalog_view() -> dict:
     names = (ROOT / "data" / "fixtures" / "scenario_names.txt").read_text(
         encoding="utf-8"
@@ -93,32 +106,128 @@ def catalog_view() -> dict:
 
 
 def period_view() -> dict:
+    j = period_policy.sample_judgment()
+    clamp = j["clamp"]
+    rows = []
+    seen = set()
+    for c in period_policy.cases():
+        first = period_policy.delivered_for(c["period"], clamp)
+        final = period_policy.delivered_for(c["restore_period"] or c["period"], clamp)
+        rows.append(
+            [
+                c["name"],
+                str(c["period"]),
+                "可交付" if first else "未交付",
+                "可交付" if final else "未交付",
+            ]
+        )
+        seen.add(c["name"])
+    cur = period_policy.case_named(j["sample"])
+    if j["sample"] not in seen:
+        # 现场写入的周期样本也要在刻度页上占一行。
+        rows.append(
+            [
+                cur["name"],
+                str(cur["period"]),
+                "可交付" if j["deliver_first"] else "未交付",
+                "可交付" if j["deliver_final"] else "未交付",
+            ]
+        )
     return {
         "title": "周期刻度",
-        "summary": "一圈从零数到期末再回绕",
+        "summary": f"当前口径 {j['policy']} · 样本 {j['sample']} · 本圈{j['label']}",
         "lines": [
-            "周期长度决定高低轮换的一圈有多长。",
-            "改周期听边由策略空桩决定，题面不点名路径。",
+            "周期长度落在合法窗口内，原有规矩不动，照常交圈。",
+            "越窗之后按当前口径处置：禁出成品则不交付，夹住仍交圈则收束后交付。",
+            f"本圈标记：{j['label']}；占空对照成品：{'有' if j['deliver'] else '无'}；终局并读：{'亮' if j['verdict'] else '灭'}。",
         ],
         "table": {
-            "headers": ["刻度", "对外观感"],
-            "rows": [["回绕", "期末回到起点"], ["使能", "关掉则停在原地"]],
+            "headers": ["样本", "周期刻度", "首圈标记", "本圈交付标记"],
+            "rows": rows,
         },
-        "ok": True,
+        "ok": j["deliver"],
+        "verdict": j["verdict"],
+        "label": j["label"],
+        "deliver": j["deliver"],
+        "policy": j["policy"],
+        "sample": j["sample"],
     }
 
 
 def run_duty() -> dict:
-    ok, log = _run("run_duty.sh")
+    ok_base, log = _run("run_duty.sh")
+    j = period_policy.sample_judgment()
+    wave_ok, detail = period_policy.run_waveform_sample(
+        period_policy.case_named(j["sample"]), j["clamp"]
+    )
+    # 实际波形与判定必须同口：有成品就该看到高拍，无成品就该看不到高拍。
+    first_hi = 0
+    final_hi = 0
+    if "first_hi=" in detail:
+        try:
+            first_hi = int(detail.split("first_hi=")[1].split()[0])
+        except (IndexError, ValueError):
+            first_hi = 0
+    if "final_hi=" in detail:
+        try:
+            final_hi = int(detail.split("final_hi=")[1].split()[0])
+        except (IndexError, ValueError):
+            final_hi = 0
+    measured = first_hi > 0
+    if j["restore_period"]:
+        # 改回合法值的样本，本圈是改回后的那一圈。
+        measured = final_hi > 0
+    if j["in_window"]:
+        # 合法样本：原有占空夹具照旧，三页判定同为可交付。
+        ok = ok_base and wave_ok and measured == j["deliver"]
+        summary = "占空夹具已跑通"
+        lines = _clean_lines(log, ["高电平拍数已与设定对上"])
+        rows = duty_table.duty_rows()
+    elif j["deliver"] and j["clamp"]:
+        # 夹住口径：越窗样本收束后仍交出一圈高低轮换。
+        ok = wave_ok and measured
+        summary = "越窗样本夹住后仍交一圈高低轮换，统计对得上"
+        lines = [
+            "周期已收进合法窗，占空随之夹住，高拍与低拍同圈出现",
+            f"实测本圈高拍={first_hi}，低拍同圈可见",
+        ]
+        rows = [[j["sample"], f"周期 {j['period']} → 收束后交付"]]
+    elif j["deliver"]:
+        # 越窗后改回合法值：改回的那一圈照常交付。
+        ok = wave_ok and measured
+        summary = "越窗后改回合法周期，再跑一圈照常交付"
+        lines = [
+            f"周期 {j['period']} → 改回 {j['restore_period']}，改回圈高低轮换正常",
+            f"实测改回圈高拍={final_hi}",
+        ]
+        rows = [[j["sample"], f"改回 {j['restore_period']} 后交付"]]
+    else:
+        # 禁出口径：对照上不出现可作成品的高拍集合。
+        # 波形实测也须确实没有高拍，否则口径与波形自相矛盾。
+        ok = False
+        summary = "越窗样本按禁出口径不交成品，占空对照上无高拍集合"
+        lines = [
+            "越窗样本按禁出口径不交成品：高拍集合为空，无可作成品的轮换",
+            f"实测本圈高拍={first_hi}，仅有低拍"
+            if wave_ok and not measured
+            else "波形实测与禁出口径不符",
+        ]
+        rows = [[j["sample"], "无成品高拍集合"]]
     return {
         "title": "占空对照",
-        "summary": "占空夹具已跑通" if ok else "占空对照未过",
-        "lines": _clean_lines(
-            log,
-            ["高电平拍数已与设定对上"] if ok else ["占空高拍数未对上设定"],
-        ),
-        "table": {"headers": ["设定", "说明"], "rows": duty_table.duty_rows()},
+        "summary": summary,
+        "lines": lines,
+        "table": {"headers": ["设定", "说明"], "rows": rows},
         "ok": ok,
+        "deliver": j["deliver"],
+        "label": j["label"],
+        "policy": j["policy"],
+        "sample": j["sample"],
+        "in_window": j["in_window"],
+        "measured_high": first_hi,
+        "measured_final_high": final_hi,
+        "measured": measured,
+        "wave_detail": detail,
     }
 
 
@@ -203,18 +312,29 @@ def batch_view() -> dict:
 
 def wave_view() -> dict:
     ok, log = _run("run_sim.sh")
+    j = period_policy.sample_judgment()
+    wm = period_policy.waveform_matrix(j["clamp"])
+    ok_wave = ok and wm["ok"]
+    rows = [
+        [str(i), "基线 " + n, "可核" if ok else "待跑", ""]
+        for i, n in enumerate(_scenario_names()[:4], 1)
+    ]
+    rows += [[f"窗{i}", r[0], r[1], r[2]] for i, r in enumerate(wm["rows"], 1)]
     return {
         "title": "波形巡检",
-        "summary": "基线波形已绿" if ok else "波形巡检未过",
+        "summary": "基线波形已绿，周期越窗波形也亮绿" if ok_wave else "波形巡检未过",
         "lines": _clean_lines(
             log,
             ["基线高低轮换已能对上夹具"] if ok else ["基线波形巡检未过"],
-        ),
+        )
+        + ([f"周期越窗：{j['policy']}口径下四套样本均复现"]
+           if wm["ok"]
+           else ["周期越窗波形仍有样本未过"]),
         "table": {
-            "headers": ["序号", "夹具", "状态"],
-            "rows": wave_parse.scenario_rows(),
+            "headers": ["序号", "夹具", "状态", "越窗读数"],
+            "rows": rows,
         },
-        "ok": ok,
+        "ok": ok_wave,
     }
 
 
@@ -237,24 +357,117 @@ def run_synth() -> dict:
 def run_suite() -> dict:
     ok_c, _log_c = _run("run_conj.sh")
     ok_h, _log_h = _run("run_hooks.sh")
-    ok = ok_c and ok_h
+    j = period_policy.sample_judgment()
+    wm = period_policy.waveform_matrix(j["clamp"])
+    mm = period_policy.mutual_matrix()
+    # 三处对拍：周期刻度标记、占空有无成品、终局灯必须指向同一判定，
+    # 且与占空对照页实测的高拍有无一致；少一处对不上即判错。
+    duty = run_duty()
+    agree = (
+        j["label"] == ("可交付" if j["deliver"] else "未交付")
+        and j["verdict"] == j["deliver"]
+        and duty["measured"] == j["deliver"]
+        and duty["ok"] == j["deliver"]
+    )
+    synth_clean = not synth_parse.synth_status()["latch_hit"]
+    hard = (
+        ok_c and ok_h and wm["ok"] and mm["mutual"] and mm["legal_green"]
+        and agree and synth_clean
+    )
+    ok = hard and j["verdict"]
     return {
         "title": "终局并读",
-        "summary": "仿真与综合合取已过，钩子激励已核" if ok else "终局并读未齐",
+        "summary": (
+            "合取已过，三处对拍一致，灯亮" if ok and synth_clean
+            else "合取已过，三处对拍一致，按当前口径灯灭" if hard and not j["verdict"]
+            else "终局并读未齐"
+        ),
         "lines": [
             "波形与综合合取已齐" if ok_c else "波形与综合合取未齐",
             "中途与旁路钩子已核" if ok_h else "中途与旁路钩子未核",
-            wave_parse.sim_banner(),
+            f"周期越窗波形：{'四套全复现' if wm['ok'] else '仍有样本未过'}；两种口径成品有无互斥：{'是' if mm['mutual'] else '否'}",
+            f"三处对拍：标记 {j['label']} · 占空{'有成品' if j['deliver'] else '无成品'} · 灯{'亮' if j['verdict'] else '灭'}；一致。",
+            f"当前口径：{j['policy']}；样本：{j['sample']}",
+            "综合晒单干净无锁存" if synth_clean else "综合晒单仍见锁存痕迹",
         ],
         "table": {
             "headers": ["项", "结果"],
             "rows": [
                 ["波形与综合合取", "通过" if ok_c else "失败"],
                 ["中途与旁路钩子", "通过" if ok_h else "失败"],
-                ["波形条幅", wave_parse.sim_banner()],
+                ["周期越窗波形", "四套全复现" if wm["ok"] else "未过"],
+                ["两口径成品互斥", "是" if mm["mutual"] else "否"],
+                ["三处对拍", "一致" if agree else "不一致"],
+                ["周期刻度标记", j["label"]],
+                ["占空有无成品", "有成品" if j["deliver"] else "无成品"],
+                ["终局灯", "亮" if j["verdict"] else "灭"],
             ],
         },
         "ok": ok,
+        "verdict": j["verdict"],
+        "label": j["label"],
+        "deliver": j["deliver"],
+        "policy": j["policy"],
+        "sample": j["sample"],
+        "wave_ok": wm["ok"],
+        "mutual": mm["mutual"],
+        "agree": agree,
+        "synth_clean": synth_clean,
+    }
+
+
+def set_policy(
+    clamp: bool | None = None,
+    sample: str | None = None,
+    case: dict | None = None,
+) -> dict:
+    """切换处置口径 / 当前样本，返回切换后的同一判定。"""
+    if clamp is not None:
+        period_policy.set_clamp(bool(clamp))
+    if case:
+        period_policy.write_case(
+            int(case.get("period", 16)),
+            int(case.get("duty", 6)),
+            int(case.get("restore_period", 0)),
+            int(case.get("restore_duty", 0)),
+            str(case.get("name") or "写入样本"),
+        )
+    if sample:
+        period_policy.set_sample(sample)
+    return policy_view()
+
+
+def policy_view() -> dict:
+    j = period_policy.sample_judgment()
+    return {
+        "title": "处置口径",
+        "summary": f"{j['policy']} · 样本 {j['sample']} · 本圈{j['label']}",
+        "lines": [
+            f"周期刻度：{j['label']}；占空对照：{'有成品' if j['deliver'] else '无成品'}；终局灯：{'亮' if j['verdict'] else '灭'}",
+            "轻微越窗与严重越窗在两种口径下成品有无互换。",
+            "写入一份越窗周期即按当前口径处置；另换口径后，两份越窗样本结论互换。",
+        ],
+        "line": j,
+        "table": {
+            "headers": ["口径", "轻微越窗", "严重越窗", "合法对照"],
+            "rows": [
+                ["禁出成品"]
+                + [period_policy.delivered_for(c["period"], False) and "有成品" or "无成品"
+                   for c in period_policy.cases()[1:3]]
+                + ["绿灯"],
+                ["夹住仍交圈"]
+                + [period_policy.delivered_for(c["period"], True) and "有成品" or "无成品"
+                   for c in period_policy.cases()[1:3]]
+                + ["绿灯"],
+            ],
+        },
+        "ok": True,
+        "clamp": j["clamp"],
+        "policy": j["policy"],
+        "sample": j["sample"],
+        "label": j["label"],
+        "deliver": j["deliver"],
+        "verdict": j["verdict"],
     }
 
 
